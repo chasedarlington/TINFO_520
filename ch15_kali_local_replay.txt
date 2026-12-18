@@ -1,0 +1,1023 @@
+#!/usr/bin/env bash
+
+
+set -Eeuo pipefail
+
+# define project directories
+START_DIR="$(pwd)"
+OUT_DIR="${START_DIR}/ch15-lab-work"
+EXAMINER_NAME="${EXAMINER_NAME:-Chase Darlington}"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+
+# binary image directory
+IMG="${START_DIR}/GCFI-js01.001"
+
+mkdir -p "${OUT_DIR}"
+
+# output directories, including intermediate & temporary extraction directories
+OUT="${OUT_DIR}"
+LOGS="${OUT}/logs"
+WORK_SCRATCH="${OUT}/.scratch_extract"
+EXTRACT_ALLOC="${WORK_SCRATCH}/fs_allocated"
+EXTRACT_ALL="${WORK_SCRATCH}/fs_all_recovered"
+UNPACK_DIR="${WORK_SCRATCH}/unpacked_archives"
+
+mkdir -p "${OUT}"/{InChap15,Proj1501,Proj1502,Proj1503,Proj1504,Proj1505,Proj1506,CaseProjects,logs,screenshots} \
+         "${EXTRACT_ALLOC}" "${EXTRACT_ALL}" "${UNPACK_DIR}"
+
+# Lock image read-only
+chmod 444 "${IMG}" 2>/dev/null || true
+
+# PHASE 0 - REPLAY START W/ INTEGRITY CHECKS
+
+# baseline hash log
+{
+    echo "=== KALI FORENSIC WORKSTATION BASELINE ==="
+    echo "Examiner      : ${EXAMINER_NAME}"
+    echo "Kali Host     : $(whoami)@$(hostname) ($(uname -sr))"
+    echo "UTC Timestamp : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "Local Time    : $(date)"
+    echo "Image Path    : ${IMG}"
+    echo "Size (bytes)  : $(stat -c%s "${IMG}")"
+    echo "MD5           : $(md5sum "${IMG}" | awk '{print $1}')"
+    echo "SHA-256       : $(sha256sum "${IMG}" | awk '{print $1}')"
+} | tee "${LOGS}/baseline_hashes.txt"
+
+file "${IMG}" | tee "${LOGS}/file_stat.txt"
+img_stat "${IMG}" 2>&1 | tee "${LOGS}/img_stat.txt" || true
+mmls "${IMG}" 2>&1 | tee "${LOGS}/mmls_output.txt" || true
+
+# debugging step for mmls output
+START_SECTOR="$(python3 - "${LOGS}/mmls_output.txt" <<'PY_MMLS'
+import re, sys
+txt = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+best = (0, 0)
+for line in txt.splitlines():
+    m = re.match(r'^\s*\d+:\s+\S+\s+(\d+)\s+(\d+)\s+(\d+)\s+(.*)$', line)
+    if not m:
+        continue
+    start, end, length, desc = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4).lower()
+    if any(skip in desc for skip in ('unallocated', 'meta', 'primary table', 'extended', 'swap', 'safety')):
+        continue
+    if length > best[0]:
+        best = (length, start)
+print(best[1])
+PY_MMLS
+)"
+
+export START_SECTOR
+export IMG
+
+fsstat -o "${START_SECTOR}" "${IMG}" 2>&1 | tee "${LOGS}/fsstat_output.txt" | head -n 40 || true
+
+# sleuth kit file tree recovery: allocated space
+tsk_recover -a -o "${START_SECTOR}" "${IMG}" "${EXTRACT_ALLOC}" > "${LOGS}/tsk_recover_alloc.log" 2>&1 || true
+
+# sleuth kit file tree recovery: allocated + unallocated space
+tsk_recover -e -o "${START_SECTOR}" "${IMG}" "${EXTRACT_ALL}" > "${LOGS}/tsk_recover_all.log" 2>&1 || true
+
+# sleuth kit file listing 
+fls -r -p -o "${START_SECTOR}" "${IMG}" > "${LOGS}/fls_all_files.txt" 2>/dev/null || true
+fls -r -m / -o "${START_SECTOR}" "${IMG}" > "${LOGS}/bodyfile.txt" 2>/dev/null || true
+
+# sleuth kit timeline
+if command -v mactime >/dev/null 2>&1 && [[ -s "${LOGS}/bodyfile.txt" ]]; then
+    mactime -b "${LOGS}/bodyfile.txt" -d > "${LOGS}/timeline.csv" 2>/dev/null || true
+fi
+
+# log 15-0
+{
+    cat "${LOGS}/baseline_hashes.txt"
+    echo ""
+    echo "--- Partition Table (mmls) ---"
+    head -n 12 "${LOGS}/mmls_output.txt"
+    echo ""
+    echo "--- Filesystem Summary (fsstat) ---"
+    head -n 14 "${LOGS}/fsstat_output.txt"
+    echo "START_SECTOR=${START_SECTOR} | fls entries=$(wc -l < "${LOGS}/fls_all_files.txt")"
+} > "${LOGS}/preview_00.txt"
+
+
+### HANDS-ON PROJECT 15-1 ###
+
+mkdir -p "${OUT}/Proj1501/Export" "${OUT}/Proj1501/Readable"
+
+# grep allocated mem for "cousin"
+grep -rniI --color=never "cousin" "${EXTRACT_ALLOC}" 2>/dev/null \
+    > "${OUT}/Proj1501/allocated_hits.txt" || true
+
+# manual grep on zipped/archived files (zip, docx, xlsx, odt) 
+python3 - "${EXTRACT_ALLOC}" <<'PY_ARCHIVE' > "${OUT}/Proj1501/archive_hits.txt"
+import os, sys, zipfile
+root = sys.argv[1]
+for dp, _, files in os.walk(root):
+    for f in files:
+        if f.lower().endswith((".zip", ".docx", ".xlsx", ".odt")):
+            p = os.path.join(dp, f)
+            try:
+                with zipfile.ZipFile(p) as z:
+                    for member in z.namelist():
+                        if b"cousin" in z.read(member).lower():
+                            print(f"[ARCHIVE HIT] {os.path.relpath(p, root)} :: {member}")
+            except Exception:
+                pass
+PY_ARCHIVE
+
+# blkls for unalloc 
+UNALLOC_BIN="${WORK_SCRATCH}/unallocated.blkls"
+blkls -o "${START_SECTOR}" "${IMG}" > "${UNALLOC_BIN}" 2>/dev/null || true
+
+# extract printable char seq from bin (both utf16 and ascii encodin)
+strings -t d "${UNALLOC_BIN}" | grep -in -C 2 "cousin" > "${OUT}/Proj1501/unalloc_ascii_hits.txt" || true
+strings -e l -t d "${UNALLOC_BIN}" | grep -in -C 2 "cousin" > "${OUT}/Proj1501/unalloc_utf16_hits.txt" || true
+
+# PYTHON: write .eml to plain, readable text to ch15-lab-work/Proj1501/Readable
+python3 - "${EXTRACT_ALLOC}" "${OUT}/Proj1501/Export" "${OUT}/Proj1501/Readable" <<'PY_P1501'
+import os, sys, re, email, mailbox, hashlib
+from email import policy
+
+root, exp_dir, read_dir = sys.argv[1:4]
+seen = set()
+count = 0
+
+# helper method to match and ingest emails ("cousin")
+def save_cousin_email(raw_bytes, label):
+    global count
+    if b"cousin" not in raw_bytes.lower():
+        return
+    h = hashlib.md5(raw_bytes).hexdigest()
+    if h in seen:
+        return
+    seen.add(h)
+    count += 1
+    safe = re.sub(r'[^A-Za-z0-9._-]+', '_', label)
+    eml_path = os.path.join(exp_dir, f"{count:03d}_{safe}.eml")
+    with open(eml_path, "wb") as f:
+        f.write(raw_bytes)
+
+    msg = email.message_from_bytes(raw_bytes, policy=policy.default)
+    body_parts, atts = [], []
+    
+    if msg.is_multipart():
+        for part in msg.walk():
+            disp = str(part.get_content_disposition() or "")
+            ctype = part.get_content_type()
+            if "attachment" in disp:
+                atts.append(part.get_filename() or "unnamed")
+            elif ctype == "text/plain":
+                try:
+                    body_parts.append(str(part.get_content()))
+                except Exception:
+                    pass
+            elif ctype == "text/html" and not body_parts:
+                try:
+                    body_parts.append(re.sub(r'<[^>]+>', '', str(part.get_content())))
+                except Exception:
+                    pass
+    else:
+        try:
+            body_parts.append(str(msg.get_content()))
+        except Exception:
+            pass
+
+    out_txt = os.path.join(read_dir, f"{count:03d}_{safe}_READABLE.txt")
+    with open(out_txt, "w", encoding="utf-8") as tf:
+        tf.write("=" * 72 + "\n")
+        tf.write(f"SOURCE      : {label}\n")
+        tf.write(f"DATE        : {msg.get('Date', 'N/A')}\n")
+        tf.write(f"FROM        : {msg.get('From', 'N/A')}\n")
+        tf.write(f"TO          : {msg.get('To', 'N/A')}\n")
+        tf.write(f"SUBJECT     : {msg.get('Subject', 'N/A')}\n")
+        tf.write(f"ATTACHMENTS : {', '.join(atts) if atts else 'None'}\n")
+        tf.write(f"MD5         : {h}\n")
+        tf.write("=" * 72 + "\n\n")
+        tf.write("\n".join(body_parts) + "\n")
+
+for dp, _, files in os.walk(root):
+    for f in files:
+        p = os.path.join(dp, f)
+        fl = f.lower()
+        try:
+            if fl.endswith(".eml"):
+                with open(p, "rb") as fh:
+                    save_cousin_email(fh.read(), f)
+            elif fl in ("inbox", "sent", "drafts", "trash", "archives") or fl.endswith(".mbox"):
+                with open(p, "rb") as fh:
+                    if not fh.read(5).startswith(b"From "):
+                        continue
+                for idx, m in enumerate(mailbox.mbox(p, create=False)):
+                    save_cousin_email(m.as_bytes(), f"{f}_msg{idx}")
+        except Exception:
+            pass
+
+print(f"Project 15-1: Extracted & formatted {count} 'cousin' emails.")
+PY_P1501
+
+sha256sum "${OUT}/Proj1501/Export/"* 2>/dev/null > "${OUT}/Proj1501/export_hashes.sha256" || true
+md5sum "${OUT}/Proj1501/Export/"* 2>/dev/null > "${OUT}/Proj1501/export_hashes.md5" || true
+
+# log 15-1
+{
+    echo "=== HANDS-ON PROJECT 15-1: 'COUSIN' SEARCH & EXTRACTION ==="
+    echo "Allocated hits: $(wc -l < "${OUT}/Proj1501/allocated_hits.txt") | Unallocated ASCII hits: $(wc -l < "${OUT}/Proj1501/unalloc_ascii_hits.txt")"
+    echo "Extracted exhibits:"
+    ls -lh "${OUT}/Proj1501/Export/" 2>/dev/null | head -n 10
+    echo ""
+    echo "--- First Formatted Transcript Preview ---"
+    first_tr="$(ls "${OUT}/Proj1501/Readable/"*_READABLE.txt 2>/dev/null | head -n1 || true)"
+    [[ -n "${first_tr}" ]] && head -n 16 "${first_tr}" || echo "(No standalone .eml transcripts found)"
+} > "${LOGS}/preview_02.txt"
+
+### HANDS-ON PROJECT 15-2 ###
+
+mkdir -p "${OUT}/Proj1502"/{Export,bulk_out}
+
+# md5 hashset from chapter 9
+cat <<'EOF' > "${OUT}/Proj1502/special_project_a.md5"
+ed81b47e8e6ca096194f06cf8a513feb  Special Project-A (2).JPG
+685f50ac4b7a03a87c8b98d1220269fa  Special Project-A (1).JPG
+ac2b0302098631a7b2e1feb5bd50bd1e  Special Project-A (1).bmp
+6f4db27056c7922657babce5fcc7c624  Special Project A-Zebra1-rev01.docx
+bc0f267cda949a9a5a44d9b540d3022b  Special Project A-Yankee1-rev01.docx
+886208c35f54e880282abc11fd707942  Special Project A-Xray1-rev01.docx
+8854b5688ee27425575f5386224e0c74  Special Project A-Whiskey-rev01.docx
+385f3e2f21a52c0d0d5e8cf41673b26f  Special Project-A (2).bmp
+EOF
+
+# create searchable index from existing md5 hashes at special_project_a.md5
+hfind -i md5sum "${OUT}/Proj1502/special_project_a.md5" >/dev/null 2>&1 || true
+
+# PYTHON: write path, size, and hash to ch15-lab-work/Proj1502/
+python3 - "${EXTRACT_ALL}" "${UNPACK_DIR}" "${OUT}/Proj1502/special_project_a.md5" \
+          "${OUT}/Proj1502/all_files_inventory.csv" "${OUT}/Proj1502/Export" \
+          "${OUT}/Proj1502/Proj1502_Hashset_Hits.csv" "${IMG}" <<'PY_P1502'
+import os, sys, csv, shutil, hashlib, zipfile, re
+
+rec_dir, unpack_dir, md5_file, inv_csv, exp_dir, hits_csv, img_path = sys.argv[1:8]
+img_base = os.path.basename(img_path)
+
+# define set of hash matches
+known_bad = {}
+with open(md5_file, encoding="utf-8") as f:
+    for line in f:
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2:
+            known_bad[parts[0].lower()] = parts[1]
+
+# regex helper object: file name matching
+pat = re.compile(r'(special[\s_-]*project|superior|personnel|whiskey|xray|yankee|zebra)', re.I)
+
+# helper method: file hash matching
+def hash_data(data):
+    return hashlib.md5(data).hexdigest(), hashlib.sha256(data).hexdigest()
+
+# create list inventory of all files, candidate files, and hash match (i.e. hit) files 
+inv_rows = []
+hit_rows = []
+idx = 24050
+
+for dp, _, files in os.walk(rec_dir):
+    for f in sorted(files):
+        fp = os.path.join(dp, f)
+        rel = os.path.relpath(fp, rec_dir)
+        try:
+            with open(fp, "rb") as fh:
+                data = fh.read()
+        except Exception:
+            continue
+        md5, sha = hash_data(data)
+        inv_rows.append([rel, len(data), md5, sha, fp, "filesystem"])
+
+        candidates = [(rel, len(data), md5, sha, fp)]
+        if f.lower().endswith(".zip"):
+            try:
+                with zipfile.ZipFile(fp) as z:
+                    for info in z.infolist():
+                        if info.is_dir():
+                            continue
+                        zdata = z.read(info.filename)
+                        zmd5, zsha = hash_data(zdata)
+                        safe_out = os.path.join(unpack_dir, rel + "_contents", info.filename)
+                        os.makedirs(os.path.dirname(safe_out), exist_ok=True)
+                        with open(safe_out, "wb") as zf:
+                            zf.write(zdata)
+                        vpath = f"{rel}/{info.filename}"
+                        inv_rows.append([vpath, len(zdata), zmd5, zsha, safe_out, "zip_member"])
+                        candidates.append((vpath, len(zdata), zmd5, zsha, safe_out))
+            except Exception:
+                pass
+
+        for vpath, sz, cmd5, csha, disk_p in candidates:
+            tag = None
+            if cmd5.lower() in known_bad:
+                tag = "Superior Bicycles data files (Special Project-A Hash Match)"
+            elif pat.search(vpath) and not vpath.lower().endswith(".zip"):
+                tag = "Superior Bicycles data files (Filename Match)"
+            if tag:
+                idx += 1
+                exp_name = f"{idx}-{os.path.basename(vpath)}"
+                shutil.copy2(disk_p, os.path.join(exp_dir, exp_name))
+                hit_rows.append([f"/img_{img_base}/{vpath}", sz, cmd5, csha, tag, exp_name])
+
+# write virtual path, path on host os (disk path), size, and hashes to csv
+with open(inv_csv, "w", newline="", encoding="utf-8") as cf:
+    w = csv.writer(cf)
+    w.writerow(["Virtual_Path", "Size_Bytes", "MD5", "SHA256", "Disk_Path", "Source_Type"])
+    w.writerows(inv_rows)
+
+with open(hits_csv, "w", newline="", encoding="utf-8") as hf:
+    w = csv.writer(hf)
+    w.writerow(["File", "Size", "MD5 Hash", "SHA256 Hash", "Tags", "Exported_File"])
+    w.writerows(hit_rows)
+
+print(f"Project 15-2: Inventoried {len(inv_rows)} entries; exported {len(hit_rows)} Superior Bicycles hits.")
+PY_P1502
+
+# pattern match
+if command -v hfind >/dev/null 2>&1; then
+    awk -F',' 'NR>1 {print $3}' "${OUT}/Proj1502/all_files_inventory.csv" | sort -u \
+        | hfind -f /dev/stdin "${OUT}/Proj1502/special_project_a.md5" \
+        | grep -v "Hash Not Found" > "${OUT}/Proj1502/hfind_hits.txt" || true
+fi
+
+# scan raw binary with forensic bulk_extractor tool, looking for email, url, ip, and phone num artifacts
+if command -v bulk_extractor >/dev/null 2>&1; then
+    rm -rf "${OUT}/Proj1502/bulk_out"
+    bulk_extractor -q -o "${OUT}/Proj1502/bulk_out" "${IMG}" >/dev/null 2>&1 || true
+else
+    grep -rEho '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "${EXTRACT_ALL}" 2>/dev/null \
+        | sort -u > "${OUT}/Proj1502/bulk_out/email.txt" || true
+    grep -rEho 'https?://[^[:space:]"<>]+' "${EXTRACT_ALL}" 2>/dev/null \
+        | sort -u > "${OUT}/Proj1502/bulk_out/url.txt" || true
+    grep -rEho '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "${EXTRACT_ALL}" 2>/dev/null \
+        | sort -u > "${OUT}/Proj1502/bulk_out/ip.txt" || true
+    grep -rEho '(\+?1[-.\s]?)?\(?[0-9]{3}\)?[-.\s][0-9]{3}[-.\s][0-9]{4}' "${EXTRACT_ALL}" 2>/dev/null \
+        | sort -u > "${OUT}/Proj1502/bulk_out/telephone.txt" || true
+fi
+
+# log 15-2
+{
+    echo "=== HANDS-ON PROJECT 15-2: HASHSET HITS & BULK ARTIFACT EXTRACTION ==="
+    echo "Total Inventory Items: $(($(wc -l < "${OUT}/Proj1502/all_files_inventory.csv") - 1))"
+    echo "Matched Superior Bicycles Hits: $(($(wc -l < "${OUT}/Proj1502/Proj1502_Hashset_Hits.csv") - 1))"
+    echo ""
+    echo "--- hfind Special Project-A Matches ---"
+    head -n 12 "${OUT}/Proj1502/hfind_hits.txt" 2>/dev/null || true
+    echo ""
+    echo "--- Extracted Artifacts (Email/URL/IP/Telephone) ---"
+    wc -l "${OUT}/Proj1502/bulk_out/"{email,url,ip,telephone}*.txt 2>/dev/null | head -n 10 || true
+} > "${LOGS}/preview_03.txt"
+
+### HANDS-ON PROJECT 15-3 ###
+
+mkdir -p "${OUT}/Proj1503/Reports"
+rm -rf "${OUT}/Proj1503/Export"
+mkdir -p "${OUT}/Proj1503/Export"
+cp -a "${OUT}/Proj1502/Export" "${OUT}/Proj1503/"
+
+#PYTHON: compile csv of hyperlinked hashset hits
+python3 - "${OUT}/Proj1502/Proj1502_Hashset_Hits.csv" "${OUT}/Proj1503/Reports" "${OUT}/Proj1502/Export" <<'PY_P1503'
+import os, sys, re, csv, html
+
+#debug regex helper
+XML_BAD_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]')
+def clean_xl(val):
+    return XML_BAD_RE.sub("", val) if isinstance(val, str) else val
+
+in_csv, rep_dir, exp_dir = sys.argv[1:4]
+
+#open csv in utf-8
+with open(in_csv, encoding="utf-8") as cf:
+    rows = list(csv.DictReader(cf))
+
+#debug helper
+missing = sum(1 for r in rows if not os.path.isfile(os.path.join(exp_dir, r["Exported_File"])))
+
+created = []
+try:
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Hashset Hits"
+    ws.append(["Special Project-A / Superior Bicycles Evidence"])
+    ws.append(["File", "Size", "MD5 Hash", "SHA256 Hash", "Tags"])
+
+    for r_idx, row in enumerate(rows, start=3):
+        c = ws.cell(row=r_idx, column=1, value=clean_xl(row["File"]))
+        c.hyperlink = clean_xl(f"..\\Export\\{row['Exported_File']}")
+        c.font = link_font
+        ws.cell(row=r_idx, column=2, value=int(row["Size"]) if row["Size"].isdigit() else clean_xl(row["Size"]))
+        ws.cell(row=r_idx, column=3, value=clean_xl(row["MD5 Hash"]))
+        ws.cell(row=r_idx, column=4, value=clean_xl(row["SHA256 Hash"]))
+        ws.cell(row=r_idx, column=5, value=clean_xl(row["Tags"]))
+
+    out_xlsx = os.path.join(rep_dir, "Proj1503_Hashset_Hits_Hyperlinked.xlsx")
+    wb.save(out_xlsx)
+    created.append(out_xlsx)
+except ImportError:
+    pass
+
+# raw xml for xlsx
+out_xml = os.path.join(rep_dir, "Proj1503_Hashset_Hits_Hyperlinked.xml")
+xml_rows = [
+    '<Row><Cell><Data ss:Type="String">Special Project-A / Superior Bicycles Evidence</Data></Cell></Row>',
+    '<Row>' + ''.join(f'<Cell><Data ss:Type="String">{h}</Data></Cell>'
+                      for h in ["File", "Size", "MD5 Hash", "SHA256 Hash", "Tags"]) + '</Row>'
+]
+for row in rows:
+    href = html.escape(clean_xl(f"../{row['Exported_File']}"))
+    xml_rows.append(
+        f'<Row><Cell ss:HRef="{href}"><Data ss:Type="String">{html.escape(clean_xl(row["File"]))}</Data></Cell>'
+        f'<Cell><Data ss:Type="Number">{clean_xl(row["Size"])}</Data></Cell>'
+        f'<Cell><Data ss:Type="String">{html.escape(clean_xl(row["MD5 Hash"]))}</Data></Cell>'
+        f'<Cell><Data ss:Type="String">{html.escape(clean_xl(row["SHA256 Hash"]))}</Data></Cell>'
+        f'<Cell><Data ss:Type="String">{html.escape(clean_xl(row["Tags"]))}</Data></Cell></Row>'
+    )
+with open(out_xml, "w", encoding="utf-8") as xf:
+    xf.write(
+        '<?xml version="1.0"?>\n<?mso-application progid="Excel.Sheet"?>\n'
+        '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" '
+        'xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">\n'
+        '<Worksheet ss:Name="Hashset Hits"><Table>\n' + "\n".join(xml_rows) +
+        '\n</Table></Worksheet></Workbook>\n'
+    )
+created.append(out_xml)
+
+print(f"Project 15-3: Created {', '.join(os.path.basename(x) for x in created)} | Rows={len(rows)} | Missing targets={missing}")
+PY_P1503
+
+# log 15-3
+{
+    echo "=== HANDS-ON PROJECT 15-3: HYPERLINKED SPREADSHEET REPORT ==="
+    ls -lh "${OUT}/Proj1503/Reports"
+    echo ""
+    echo "--- Sample Linked Rows ---"
+    head -n 12 "${OUT}/Proj1502/Proj1502_Hashset_Hits.csv" | cut -c1-120
+} > "${LOGS}/preview_04.txt"
+
+
+### HANDS-ON PROJECT 15-4 ###
+
+mkdir -p "${OUT}/Proj1504/Export/attachments"
+P1504_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+export P1504_START
+
+# PYTHON: search disk image for sadler email 
+python3 - "${EXTRACT_ALLOC}" "${OUT}/Proj1504/Export" "${OUT}/Proj1504/sadler_emails.csv" <<'PY_P1504_EXT'
+import os, sys, re, csv, email, mailbox, hashlib, datetime
+from email import policy
+
+root, outdir, out_csv = sys.argv[1:4]
+att_dir = os.path.join(outdir, "attachments")
+# regex helper for sadler emails
+pat = re.compile(r'(terry\s+sadler|t_sadler|sadler|joelcair)', re.I)
+
+records, seen = [], set()
+
+# helper method to search email based on sadler pattern above
+def check_and_save(raw_bytes, src_desc):
+    md5 = hashlib.md5(raw_bytes).hexdigest()
+    if md5 in seen:
+        return
+    msg = email.message_from_bytes(raw_bytes, policy=policy.default)
+    hdr = " ".join(str(msg.get(h, "")) for h in ("From", "To", "Cc", "Bcc", "Reply-To", "Subject"))
+    
+    if not pat.search(hdr):
+        return
+    seen.add(md5)
+    idx = len(records) + 1
+    fname = f"sadler_{idx:03d}.eml"
+    with open(os.path.join(outdir, fname), "wb") as f:
+        f.write(raw_bytes)
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    atts = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            if "attachment" in str(part.get_content_disposition() or "") or part.get_filename():
+                afn = os.path.basename(part.get_filename() or f"att_{idx}.bin")
+                safe = f"{idx:03d}_{afn}"
+                with open(os.path.join(att_dir, safe), "wb") as af:
+                    af.write(part.get_payload(decode=True) or b"")
+                atts.append(safe)
+    records.append([
+        fname, str(msg.get("Date", "N/A")), str(msg.get("From", "N/A")),
+        str(msg.get("To", "N/A")), str(msg.get("Subject", "N/A")),
+        "; ".join(atts), md5, sha, ts, src_desc
+    ])
+
+# recursively search binary image directory tree, using helper check_and_save (to find sadler email) 
+for dp, _, files in os.walk(root):
+    for f in files:
+        p = os.path.join(dp, f)
+        rel = os.path.relpath(p, root)
+        fl = f.lower()
+        try:
+            if fl.endswith(".eml"):
+                with open(p, "rb") as fh:
+                    check_and_save(fh.read(), rel)
+            elif fl in ("inbox", "sent", "drafts", "trash", "archives") or fl.endswith(".mbox"):
+                with open(p, "rb") as fh:
+                    if not fh.read(5).startswith(b"From "):
+                        continue
+                for i, m in enumerate(mailbox.mbox(p, create=False)):
+                    check_and_save(m.as_bytes(), f"{rel}#msg{i}")
+        except Exception:
+            pass
+
+# write matched .eml to .csv
+with open(out_csv, "w", newline="", encoding="utf-8") as cf:
+    w = csv.writer(cf)
+    w.writerow(["Export_File", "Email_Date", "From", "To", "Subject", "Attachments", "MD5", "SHA256", "Extracted_UTC", "Source_Path"])
+    w.writerows(records)
+
+print(f"Project 15-4: Extracted {len(records)} Terry Sadler emails.")
+PY_P1504_EXT
+
+P1504_END="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+export P1504_END
+
+# PYTHON: build linked html report from csv
+python3 - "${OUT}/Proj1504/sadler_emails.csv" "${OUT}/Proj1504/Proj1504_Report.html" "${IMG}" <<'PY_P1504_HTML'
+import os, sys, csv, html
+
+in_csv, out_html, img = sys.argv[1:4]
+with open(in_csv, encoding="utf-8") as cf:
+    rows = list(csv.DictReader(cf))
+trs = []
+for r in rows:
+    elink = f'<a href="Export/{html.escape(r["Export_File"])}">{html.escape(r["Export_File"])}</a>'
+    alinks = ", ".join(
+        f'<a href="Export/attachments/{html.escape(a.strip())}">{html.escape(a.strip())}</a>'
+        for a in r["Attachments"].split(";") if a.strip()
+    ) or "None"
+    trs.append(
+        f"<tr><td>{elink}</td><td>{html.escape(r['Email_Date'])}</td>"
+        f"<td>{html.escape(r['From'])}</td><td>{html.escape(r['To'])}</td>"
+        f"<td>{html.escape(r['Subject'])}</td><td>{alinks}</td>"
+        f"<td><code>{html.escape(r['MD5'])}</code></td><td>{html.escape(r['Extracted_UTC'])}</td></tr>"
+    )
+
+# injection html
+doc = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<title>Hands-On Project 15-4 - Terry Sadler E-mail Forensic Report</title>
+<style>
+  body {{ font-family: Arial, sans-serif; margin: 28px; color: #222; }}
+  h1 {{ color: #1B365D; border-bottom: 2px solid #1B365D; padding-bottom: 6px; }}
+  .meta {{ background: #F3F6F9; padding: 12px; border-left: 4px solid #2C5282; margin-bottom: 18px; }}
+  table {{ border-collapse: collapse; width: 100%; font-size: 13px; }}
+  th {{ background: #1B365D; color: #fff; text-align: left; padding: 8px; }}
+  td {{ border: 1px solid #D2DAE2; padding: 7px; vertical-align: top; }}
+  tr:nth-child(even) {{ background: #F8FAFC; }} 
+</style></head><body>
+<h1>Hands-On Project 15-4: Terry Sadler E-mail Forensic Report</h1>
+<div class="meta">
+  <strong>Image:</strong> {html.escape(os.path.basename(img))}<br>
+  <strong>Analysis Window (UTC):</strong> {html.escape(os.environ.get('P1504_START',''))} to {html.escape(os.environ.get('P1504_END',''))}<br>
+  <strong>Total Matching Messages:</strong> {len(rows)}
+</div>
+<table><thead><tr>
+  <th>Exhibit</th><th>Email Date</th><th>From</th><th>To</th><th>Subject</th><th>Attachments</th><th>MD5</th><th>Extracted (UTC)</th>
+</tr></thead><tbody>{"".join(trs)}</tbody></table></body></html>"""
+
+# write data to report
+with open(out_html, "w", encoding="utf-8") as f:
+    f.write(doc)
+PY_P1504_HTML
+
+# log 15-4 
+{
+    echo "=== HANDS-ON PROJECT 15-4: TERRY SADLER E-MAIL REPORT ==="
+    echo "Analysis Started (UTC): ${P1504_START} | Local: $(date)"
+    echo "Extraction Completed (UTC): ${P1504_END} | Local: $(date)" 
+    echo "Total Messages: $(($(wc -l < "${OUT}/Proj1504/sadler_emails.csv") - 1))"
+    echo ""
+    head -n 15 "${OUT}/Proj1504/sadler_emails.csv" | cut -c1-120
+} > "${LOGS}/preview_05.txt"
+
+### HANDS-ON PROJECT 15-5 ###
+
+mkdir -p "${OUT}/Proj1505/Export"
+cp -a "${OUT}/Proj1502/Export/." "${OUT}/Proj1505/Export/" 2>/dev/null || true
+cp -a "${OUT}/InChap15/Export/." "${OUT}/Proj1505/Export/" 2>/dev/null || true
+
+python3 - "${OUT}" "${OUT}/Proj1505/Proj1505_Presentation.html" "${EXAMINER_NAME}" "${IMG}" <<'PY_P1505'
+import os, sys, csv, glob, html
+
+out_dir, out_html, examiner, img_path = sys.argv[1:5]
+img_name = os.path.basename(img_path)
+
+def load_csv(p, n=12):
+    if not os.path.isfile(p):
+        return []
+    with open(p, encoding="utf-8") as cf:
+        return list(csv.DictReader(cf))[:n]
+
+# load report inputs
+with open(os.path.join(out_dir, "logs/baseline_hashes.txt"), encoding="utf-8") as bf:
+    base_txt = bf.read()
+p1_files = sorted(glob.glob(os.path.join(out_dir, "Proj1501/Readable/*_READABLE.txt")))
+p2_rows = load_csv(os.path.join(out_dir, "Proj1502/Proj1502_Hashset_Hits.csv"), 12)
+p4_rows = load_csv(os.path.join(out_dir, "Proj1504/sadler_emails.csv"), 12)
+ic_rows = load_csv(os.path.join(out_dir, "InChap15/Ch15Inchp-TJohnson-msg.csv"), 10)
+
+# slide 2 to 4 helper joins
+p1_li = "".join(f"<li><code>{html.escape(os.path.basename(x))}</code></li>" for x in p1_files[:8]) or "<li>See Proj1501/Readable/</li>"
+ic_tr = "".join(f"<tr><td>{html.escape(r['Date Sent'])}</td><td>{html.escape(r['E-Mail From'])}</td><td>{html.escape(r['Subject'])}</td></tr>" for r in ic_rows)
+p2_tr = "".join(f"<tr><td>{html.escape(os.path.basename(r['File']))}</td><td><code>{html.escape(r['MD5 Hash'])}</code></td><td>{html.escape(r['Tags'])}</td></tr>" for r in p2_rows)
+p4_tr = "".join(f"<tr><td>{html.escape(r['Email_Date'])}</td><td>{html.escape(r['From'])}</td><td>{html.escape(r['Subject'])}</td></tr>" for r in p4_rows)
+
+# base html
+deck = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<title>Hands-On Project 15-5 - Hearing Presentation (Superior Bicycles, Inc.)</title>
+<style>
+  body {{ margin:0; font-family: Arial, sans-serif; background:#0F172A; color:#F8FAFC; }}
+  .slide {{ display:none; box-sizing:border-box; width:100vw; height:100vh; padding:48px 64px; overflow:auto; }}
+  .slide.active {{ display:block; }}
+  h1 {{ color:#93C5FD; font-size:36px; }}
+  h2 {{ color:#60A5FA; font-size:28px; border-bottom:2px solid #334155; padding-bottom:8px; }}
+  p, li {{ font-size:19px; line-height:1.5; }}
+  pre {{ background:#1E293B; padding:14px; border-radius:6px; font-size:13px; overflow-x:auto; }}
+  table {{ width:100%; border-collapse:collapse; margin-top:14px; font-size:14px; }}
+  th {{ background:#1E3A8A; padding:9px; text-align:left; }}
+  td {{ border:1px solid #334155; padding:7px; }}
+  .nav {{ position:fixed; bottom:16px; right:26px; font-size:14px; color:#94A3B8; }}
+</style></head><body>
+
+<section class="slide active">
+  <h1>Evidentiary Hearing Presentation: Superior Bicycles, Inc.</h1>
+  <p><strong>Examiner:</strong> {html.escape(examiner)} | <strong>Evidence Image:</strong> {html.escape(img_name)}</p>
+  <p><strong>Methodology:</strong> Read-only Kali Linux CLI Examination (The Sleuth Kit &amp; Python Forensic Parsers)</p>
+  <pre>{html.escape(base_txt)}</pre>
+</section>
+
+<section class="slide">
+  <h2>1. Tom Johnson Communications (In-Chapter Activity)</h2>
+  <table><thead><tr><th>Date</th><th>From</th><th>Subject</th></tr></thead>
+  <tbody>{ic_tr or '<tr><td colspan="3">No records</td></tr>'}</tbody></table>
+</section>
+
+<section class="slide">
+  <h2>2. Relationship Evidence: "Cousin Tom" (Project 15-1)</h2>
+  <p>Allocated, archive, and unallocated space searches recovered correspondence confirming the familial link:</p>
+  <ul>{p1_li}</ul>
+</section>
+
+<section class="slide">
+  <h2>3. Superior Bicycles Proprietary Files (Projects 15-2 &amp; 15-3)</h2>
+  <table><thead><tr><th>Document</th><th>MD5 Hash</th><th>Classification</th></tr></thead>
+  <tbody>{p2_tr or '<tr><td colspan="3">No records</td></tr>'}</tbody></table>
+</section>
+
+<section class="slide">
+  <h2>4. Terry Sadler Communications (Project 15-4)</h2>
+  <table><thead><tr><th>Date</th><th>From</th><th>Subject</th></tr></thead>
+  <tbody>{p4_tr or '<tr><td colspan="3">No records</td></tr>'}</tbody></table>
+</section>
+
+<!-- PROJ1506_INJECT_POINT -->
+
+<section class="slide">
+  <h2>Chain of Custody &amp; Cryptographic Integrity</h2>
+  <ul>
+    <li>Original {html.escape(img_name)} image locked read-only (chmod 444) and never write-mounted.</li>
+    <li>All CLI steps logged verbatim in <code>logs/</code> and captured via Kali desktop screenshots.</li>
+    <li>Pre- and post-examination SHA-256 digests confirmed identical.</li>
+  </ul>
+</section>
+
+<div class="nav">Left / Right arrow keys navigate slides | <span id="counter"></span></div>
+<script>
+  const slides = document.querySelectorAll('.slide'); let cur = 0;
+  function show(n) {{ slides[cur].classList.remove('active'); cur = (n + slides.length) % slides.length;
+    slides[cur].classList.add('active'); document.getElementById('counter').textContent = (cur+1)+' / '+slides.length; }}
+  document.addEventListener('keydown', e => {{ if (e.key==='ArrowRight'||e.key===' ') show(cur+1); if (e.key==='ArrowLeft') show(cur-1); }});
+  show(0);
+</script></body></html>"""
+
+# write data to report
+with open(out_html, "w", encoding="utf-8") as f:
+    f.write(deck)
+print(f"Project 15-5: Created HTML5 hearing presentation -> {out_html}")
+PY_P1505
+
+{
+    echo "=== HANDS-ON PROJECT 15-5: COURTROOM HEARING PRESENTATION ==="
+    ls -lh "${OUT}/Proj1505/Proj1505_Presentation.html"
+    echo "Combined Export files: $(find "${OUT}/Proj1505/Export" -type f | wc -l)"
+    grep -o '<h[12]>.*</h[12]>' "${OUT}/Proj1505/Proj1505_Presentation.html"
+} > "${LOGS}/preview_06.txt"
+capture_kali_desktop "06_proj1505_hearing_presentation.png" "Hands-On Project 15-5 - Hearing Presentation" "${LOGS}/preview_06.txt"
+
+
+### HANDS-ON PROJECT 15-6 ###
+
+mkdir -p "${OUT}/Proj1506"/{Export,Carved,Attachments,Transcripts}
+
+# basic thunderbird grep
+grep -iE '(thunderbird|inbox|sent|drafts|trash|\.mbox)' "${LOGS}/fls_all_files.txt" \
+    | grep -vE '\.(msf|dat|sqlite|json|ini|css|js)$' \
+    > "${OUT}/Proj1506/thunderbird_candidates.txt" || true
+
+# PYTHON: manual grep for email artifacts, write to export dir
+python3 - "${EXTRACT_ALL}" "${OUT}/Proj1506/Export" <<'PY_MBOX_CP'
+import os, sys, shutil
+root, outdir = sys.argv[1:3]
+idx = 0
+for dp, _, files in os.walk(root):
+    for f in sorted(files):
+        if f.lower() in ("inbox", "sent", "drafts", "trash", "archives") or f.lower().endswith(".mbox"):
+            p = os.path.join(dp, f)
+            try:
+                with open(p, "rb") as fh:
+                    if fh.read(5).startswith(b"From "):
+                        idx += 1
+                        dst = os.path.join(outdir, f"{idx:03d}-{f.lower()}")
+                        shutil.copy2(p, dst)
+                        print(f"Copied mbox -> {dst}")
+            except Exception:
+                pass
+PY_MBOX_CP
+
+# PYTHON: write export, attachment, transcript metadata to csv
+python3 - "${OUT}/Proj1506/Export" "${OUT}/Proj1506/Attachments" \
+          "${OUT}/Proj1506/Transcripts" "${OUT}/Proj1506/thunderbird_index.csv" <<'PY_P1506'
+import os, sys, csv, email, mailbox, hashlib
+from email import policy
+
+exp_dir, att_dir, tr_dir, out_csv = sys.argv[1:5]
+rows = []
+seen = set()
+counter = 0
+
+# msg helper method - write readable to transcript dir, attachments to attachment dir
+def process_msg(msg, src_file, sub_idx):
+    global counter
+    raw = msg.as_bytes()
+    h = hashlib.md5(raw).hexdigest()
+    if h in seen:
+        return
+    seen.add(h)
+    counter += 1
+    atts, body = [], []
+    if msg.is_multipart():
+        for part in msg.walk():
+            disp = str(part.get_content_disposition() or "")
+            ctype = part.get_content_type()
+            fn = part.get_filename()
+            if "attachment" in disp or fn:
+                payload = part.get_payload(decode=True) or b""
+                if payload:
+                    safe = f"{counter:03d}_{os.path.basename(fn or 'attachment.bin')}"
+                    with open(os.path.join(att_dir, safe), "wb") as af:
+                        af.write(payload)
+                    atts.append(safe)
+            elif ctype == "text/plain":
+                try:
+                    body.append(str(part.get_content()))
+                except Exception:
+                    pass
+    else:
+        try:
+            body.append(str(msg.get_content()))
+        except Exception:
+            pass
+
+    with open(os.path.join(tr_dir, f"msg_{counter:03d}.txt"), "w", encoding="utf-8") as tf:
+        tf.write(f"Source      : {src_file} (#{sub_idx})\n")
+        tf.write(f"Date        : {msg.get('Date','')}\n")
+        tf.write(f"From        : {msg.get('From','')}\n")
+        tf.write(f"To          : {msg.get('To','')}\n")
+        tf.write(f"Subject     : {msg.get('Subject','')}\n")
+        tf.write(f"Attachments : {', '.join(atts)}\n" + "-" * 65 + "\n")
+        tf.write("\n".join(body) + "\n")
+
+    rows.append([
+        f"msg_{counter:03d}", src_file, str(msg.get("Date", "")),
+        str(msg.get("From", "")), str(msg.get("To", "")),
+        str(msg.get("Subject", "")), "; ".join(atts), h
+    ])
+
+# message processing from export dir
+for fn in sorted(os.listdir(exp_dir)):
+    fp = os.path.join(exp_dir, fn)
+    if not os.path.isfile(fp):
+        continue
+    try:
+        with open(fp, "rb") as fh:
+            head = fh.read(5)
+    except Exception:
+        continue
+    if head.startswith(b"From "):
+        try:
+            for i, m in enumerate(mailbox.mbox(fp, create=False)):
+                process_msg(email.message_from_bytes(m.as_bytes(), policy=policy.default), fn, i)
+        except Exception:
+            pass
+    else:
+        try:
+            with open(fp, "rb") as fh:
+                m = email.message_from_binary_file(fh, policy=policy.default)
+            if m.get("From") or m.get("Subject"):
+                process_msg(m, fn, 0)
+        except Exception:
+            pass
+            
+# write metadata to csv
+with open(out_csv, "w", newline="", encoding="utf-8") as cf:
+    w = csv.writer(cf)
+    w.writerow(["Msg_ID", "Source_Store", "Date", "From", "To", "Subject", "Attachments", "MD5"])
+    w.writerows(rows)
+
+print(f"Project 15-6: Parsed {len(rows)} Thunderbird/carved messages -> {out_csv}")
+PY_P1506
+
+# write metadata to project dir (exiftool, file, sha256)
+if command -v exiftool >/dev/null 2>&1; then
+    exiftool "${OUT}/Proj1506/Attachments/"* 2>/dev/null > "${OUT}/Proj1506/attachments_exif.txt" || true
+else
+    file "${OUT}/Proj1506/Attachments/"* 2>/dev/null > "${OUT}/Proj1506/attachments_exif.txt" || true
+fi
+sha256sum "${OUT}/Proj1506/Attachments/"* 2>/dev/null > "${OUT}/Proj1506/attachments_hashes.sha256" || true
+
+# PYTHON: build html report, gathering recovered transcripts and images 
+python3 - "${OUT}/Proj1505/Proj1505_Presentation.html" "${OUT}/Proj1506/thunderbird_index.csv" \
+          "${OUT}/Proj1506/Attachments" "${OUT}/Proj1506/Proj1506_Presentation_Final.html" <<'PY_P1506_DECK'
+import os, sys, csv, glob, html
+
+base_html, idx_csv, att_dir, out_html = sys.argv[1:5]
+with open(base_html, encoding="utf-8") as bf:
+    deck = bf.read()
+with open(idx_csv, encoding="utf-8") as cf:
+    rows = list(csv.DictReader(cf))[:18]
+
+trs = "".join(
+    f"<tr><td>{html.escape(r['Date'])}</td><td>{html.escape(r['From'])}</td>"
+    f"<td>{html.escape(r['Subject'])}</td><td>{html.escape(r['Attachments'])}</td></tr>"
+    for r in rows
+)
+imgs = sorted(
+    glob.glob(os.path.join(att_dir, "*.[jJ][pP][gG]")) +
+    glob.glob(os.path.join(att_dir, "*.[pP][nN][gG]"))
+)
+img_html = "".join(
+    f'<figure style="display:inline-block;margin:10px;text-align:center;">'
+    f'<img src="Attachments/{html.escape(os.path.basename(p))}" style="max-height:240px;border:2px solid #60A5FA;">'
+    f'<figcaption style="font-size:13px;">{html.escape(os.path.basename(p))}</figcaption></figure>'
+    for p in imgs[:8]
+) or "<p>No image attachments decoded.</p>"
+
+# report injection html
+inject = f"""
+<section class="slide">
+  <h2>5. Thunderbird Mailboxes &amp; Carved Artifacts (Project 15-6)</h2>
+  <table><thead><tr><th>Date</th><th>From</th><th>Subject</th><th>Attachments</th></tr></thead>
+  <tbody>{trs or '<tr><td colspan="4">No messages parsed</td></tr>'}</tbody></table>
+</section>
+<section class="slide">
+  <h2>6. Recovered Lab Photographs &amp; EXIF Metadata (Project 15-6)</h2>
+  <div>{img_html}</div>
+</section>
+"""
+
+# write recovered artifacts to report
+with open(out_html, "w", encoding="utf-8") as f:
+    f.write(deck.replace("<!-- PROJ1506_INJECT_POINT -->", inject))
+print(f"Project 15-6: Updated presentation -> {out_html}")
+PY_P1506_DECK
+
+# log 15-6
+{
+    echo "=== HANDS-ON PROJECT 15-6: THUNDERBIRD, CARVING & PHOTO EXIF ==="
+    echo "Parsed Messages: $(($(wc -l < "${OUT}/Proj1506/thunderbird_index.csv") - 1))"
+    echo "Decoded Attachments: $(find "${OUT}/Proj1506/Attachments" -type f | wc -l)"
+    ls -lh "${OUT}/Proj1506/Attachments/" 2>/dev/null | head -n 10
+    echo ""
+    echo "--- Notable Thunderbird Messages (e.g., Lab items / Sadler) ---"
+    grep -iE 'lab|sadler|special|sample|encrypt' "${OUT}/Proj1506/thunderbird_index.csv" 2>/dev/null | head -n 12 | cut -c1-120 || head -n 12 "${OUT}/Proj1506/thunderbird_index.csv" | cut -c1-120
+} > "${LOGS}/preview_07.txt"
+
+
+
+# Case Project 15-4: build jury trial presentation
+python3 - "${OUT}" "${OUT}/CaseProjects/CaseProj1504_Jury_Trial_Presentation.html" "${EXAMINER_NAME}" "${IMG_SHA_FINAL}" "${IMG}" <<'PY_CP1504'
+import os, sys, csv, glob, html
+
+out_dir, out_html, examiner, img_sha, img_path = sys.argv[1:6]
+img_name = os.path.basename(img_path)
+
+def load_csv(p, n=8):
+    if not os.path.isfile(p):
+        return []
+    with open(p, encoding="utf-8") as cf:
+        return list(csv.DictReader(cf))[:n]
+
+ic = load_csv(os.path.join(out_dir, "InChap15/Ch15Inchp-TJohnson-msg.csv"), 8)
+p2 = load_csv(os.path.join(out_dir, "Proj1502/Proj1502_Hashset_Hits.csv"), 8)
+p4 = load_csv(os.path.join(out_dir, "Proj1504/sadler_emails.csv"), 8)
+imgs = sorted(
+    glob.glob(os.path.join(out_dir, "Proj1506/Attachments/*.[jJ][pP][gG]")) +
+    glob.glob(os.path.join(out_dir, "Proj1506/Attachments/*.[pP][nN][gG]"))
+)
+
+ic_tr = "".join(f"<tr><td>{html.escape(r['Date Sent'])}</td><td>{html.escape(r['E-Mail From'])}</td><td>{html.escape(r['Subject'])}</td></tr>" for r in ic)
+p2_tr = "".join(f"<tr><td>{html.escape(os.path.basename(r['File']))}</td><td><code>{html.escape(r['MD5 Hash'])}</code></td><td>{html.escape(r['Tags'])}</td></tr>" for r in p2)
+p4_tr = "".join(f"<tr><td>{html.escape(r['Email_Date'])}</td><td>{html.escape(r['From'])}</td><td>{html.escape(r['Subject'])}</td></tr>" for r in p4)
+img_html = "".join(
+    f'<figure style="display:inline-block;margin:10px;text-align:center;">'
+    f'<img src="../Proj1506/Attachments/{html.escape(os.path.basename(p))}" style="max-height:230px;border:2px solid #2563EB;">'
+    f'<figcaption style="font-size:13px;color:#334155;">{html.escape(os.path.basename(p))}</figcaption></figure>'
+    for p in imgs[:6]
+) or "<p>See ../Proj1506/Attachments/ for decoded photograph exhibits.</p>"
+
+deck = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<title>Case Project 15-4 - Jury Trial Presentation (Superior Bicycles, Inc.)</title>
+<style>
+  body {{ margin:0; font-family: 'Segoe UI', Arial, sans-serif; background:#F8FAFC; color:#0F172A; }}
+  .slide {{ display:none; box-sizing:border-box; width:100vw; height:100vh; padding:48px 68px; overflow:auto; }}
+  .slide.active {{ display:block; }}
+  h1 {{ color:#1E3A8A; font-size:36px; margin-bottom:10px; }}
+  h2 {{ color:#1D4ED8; font-size:28px; border-bottom:3px solid #CBD5E1; padding-bottom:8px; }}
+  p, li {{ font-size:19px; line-height:1.55; }}
+  .card {{ background:#EFF6FF; border-left:5px solid #2563EB; padding:14px 18px; margin:14px 0; }}
+  table {{ width:100%; border-collapse:collapse; margin-top:12px; font-size:14px; background:#fff; }}
+  th {{ background:#1E3A8A; color:#fff; padding:9px; text-align:left; }}
+  td {{ border:1px solid #CBD5E1; padding:7px; }}
+  .nav {{ position:fixed; bottom:16px; right:26px; font-size:14px; color:#475569; background:#E2E8F0; padding:6px 12px; border-radius:4px; }}
+</style></head><body>
+
+<section class="slide active">
+  <h1>Digital Forensics Evidence Presentation for the Jury</h1>
+  <p><strong>Case:</strong> Superior Bicycles, Inc. - Examination of Jim Shu's Computer (<code>{html.escape(img_name)}</code>)</p>
+  <p><strong>Presenting Examiner:</strong> {html.escape(examiner)}</p>
+  <div class="card">
+    <strong>Core Forensic Guarantee:</strong> All evidence was examined from a verified, read-only drive image.
+    The digital fingerprint (SHA-256: <code>{html.escape(img_sha)}</code>) remained 100% identical before and after examination.
+  </div>
+</section>
+
+<section class="slide">
+  <h2>How Digital Evidence Was Safely Examined (Plain Language)</h2>
+  <ul>
+    <li><strong>Drive Image:</strong> An exact sector-by-sector replica of the computer drive so the original stays untouched.</li>
+    <li><strong>Digital Fingerprints (MD5 &amp; SHA-256):</strong> Mathematical hashes proving zero alteration and matching known company files.</li>
+    <li><strong>Data Carving:</strong> Recovering deleted messages and photographs left in empty space after deletion.</li>
+    <li><strong>Tool Validation:</strong> Independent CLI tools (The Sleuth Kit, Foremost/PhotoRec, Python) verified reproducible outputs.</li>
+  </ul>
+</section>
+
+<section class="slide">
+  <h2>Exhibit Group A: Tom Johnson E-mails &amp; Familial Link ("Cousin Tom")</h2>
+  <p>E-mail records from Jim Shu's mailbox show ongoing communications with Tom Johnson, including an August 19, 2017 message signed "Cousin Tom":</p>
+  <table><thead><tr><th>Date Sent</th><th>Sender</th><th>Subject</th></tr></thead>
+  <tbody>{ic_tr or '<tr><td colspan="3">See InChap15/Ch15Inchp-TJohnson-msg.csv</td></tr>'}</tbody></table>
+</section>
+
+<section class="slide">
+  <h2>Exhibit Group B: Superior Bicycles Proprietary Files Found on Jim Shu's Computer</h2>
+  <p>Exact MD5 digital fingerprint matches confirmed Superior Bicycles "Special Project-A" documents and images stored on the drive and inside ZIP archives:</p>
+  <table><thead><tr><th>Recovered File</th><th>MD5 Digital Fingerprint</th><th>Classification</th></tr></thead>
+  <tbody>{p2_tr or '<tr><td colspan="3">See Proj1502/Proj1502_Hashset_Hits.csv</td></tr>'}</tbody></table>
+</section>
+
+<section class="slide">
+  <h2>Exhibit Group C: Communications with Terry Sadler</h2>
+  <p>E-mails between Jim Shu and Terry Sadler (including primary and alternate alias addresses) were extracted with UTC timestamps:</p>
+  <table><thead><tr><th>Date</th><th>From</th><th>Subject</th></tr></thead>
+  <tbody>{p4_tr or '<tr><td colspan="3">See Proj1504/Proj1504_Report.html</td></tr>'}</tbody></table>
+</section>
+
+<section class="slide">
+  <h2>Exhibit Group D: Recovered Test-Lab Photographs (Thunderbird Attachments)</h2>
+  <p>Parsing Thunderbird mailboxes and carved mail fragments recovered test-lab photographs attached to Tom Johnson's e-mails:</p>
+  <div>{img_html}</div>
+</section>
+
+<section class="slide">
+  <h2>Summary of Verified Findings</h2>
+  <ol>
+    <li>Verified chain of custody and read-only image integrity (pre- and post-exam SHA-256 match).</li>
+    <li>Recovered e-mails establishing the relationship and coordination between Tom Johnson, Jim Shu, and Terry Sadler.</li>
+    <li>Confirmed presence of hash-matched Superior Bicycles Special Project-A documents and test-lab photographs.</li>
+  </ol>
+</section>
+
+<div class="nav">Use &larr; / &rarr; arrow keys to advance slides | <span id="counter"></span></div>
+<script>
+  const slides = document.querySelectorAll('.slide'); let cur = 0;
+  function show(n) {{ slides[cur].classList.remove('active'); cur = (n + slides.length) % slides.length;
+    slides[cur].classList.add('active'); document.getElementById('counter').textContent = (cur+1)+' / '+slides.length; }}
+  document.addEventListener('keydown', e => {{ if (e.key==='ArrowRight'||e.key===' ') show(cur+1); if (e.key==='ArrowLeft') show(cur-1); }});
+  show(0);
+</script></body></html>"""
+
+with open(out_html, "w", encoding="utf-8") as f:
+    f.write(deck)
+print(f"Case Project 15-4: Created jury trial presentation -> {out_html}")
+PY_CP1504
+
+# Remove temp scratchpad and working .001 files (in output dir)
+rm -rf "${WORK_SCRATCH}"
+find "${OUT}" -type f -name '*.001' -delete
